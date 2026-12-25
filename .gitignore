@@ -1,0 +1,20 @@
+# Compiled binaries (go build output)
+/bank/bank
+/bank/demo
+/bank/api
+/booking-app/booking-app
+*.exe
+*.test
+
+# Test coverage output
+*.out
+coverage.html
+
+# Secrets and local env (Lesson 9+: DB passwords, JWT keys)
+.env
+.env.*
+
+# Editor / OS clutter
+.vscode/
+.idea/
+.DS_Store
