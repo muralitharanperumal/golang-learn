@@ -50,6 +50,23 @@ func NewBank(fraud FraudChecker) *Bank {
 	}
 }
 
+// Balance returns an account's balance in cents. It's the public way for
+// other packages (like httpapi) to read a balance: they can't call the
+// lowercase lock()/balanceLocked() methods.
+func (b *Bank) Balance(id string) (int64, error) {
+	// No b.mu here: Get takes the bank's read lock itself. Taking b.mu
+	// again here would deadlock, because Go mutexes aren't re-entrant.
+	acc, err := b.Get(id)
+	if err != nil {
+		return 0, fmt.Errorf("balance: %w", err) // keep the chain: errors.Is still finds ErrAccountNotFound
+	}
+
+	// The account's own lock: a transfer might be changing this balance right now.
+	acc.lock()
+	defer acc.unlock()
+	return acc.balanceLocked(), nil
+}
+
 func (b *Bank) Open(id string, acc BankAccount) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
