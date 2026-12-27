@@ -3,6 +3,7 @@ package httpapi
 
 import (
 	"bank"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // Server holds what the handlers need. Each request runs in its own
@@ -85,8 +87,14 @@ func (s *Server) handleTransfer(w http.ResponseWriter, r *http.Request) {
 	// ONE place (package bank), not copied into every API.
 	//
 	// r.Context() is canceled if the client disconnects, so a slow fraud
-	// check stops instead of running for nobody.
-	if err := s.bank.Transfer(r.Context(), req.From, req.To, req.AmountCents); err != nil {
+	// check stops instead of running for nobody. On top of that, give the
+	// transfer its OWN deadline, shorter than the server's WriteTimeout
+	// (30s): the work stops cleanly with a 504, instead of finishing after
+	// the response can no longer be written (the WriteTimeout trap).
+	ctx, cancel := context.WithTimeout(r.Context(), transferTimeout)
+	defer cancel()
+
+	if err := s.bank.Transfer(ctx, req.From, req.To, req.AmountCents); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -203,6 +211,17 @@ var errorStatuses = []struct {
 	{bank.ErrAccountFrozen, http.StatusUnprocessableEntity},
 }
 
+const (
+	// transferTimeout bounds one transfer (mostly the fraud check). It must
+	// stay well below the server's WriteTimeout (30s in cmd/api).
+	transferTimeout = 10 * time.Second
+
+	// statusClientClosedRequest is nginx's non-standard 499: "the client
+	// closed the connection before the server answered". net/http has no
+	// constant for it, but log tools widely understand it.
+	statusClientClosedRequest = 499
+)
+
 // requestError is a problem with the HTTP request itself (bad JSON, too
 // big...). We wrote its message ourselves, so it's safe to send to the client.
 type requestError struct {
@@ -260,6 +279,21 @@ func writeError(w http.ResponseWriter, err error) {
 	var reqErr *requestError
 	if errors.As(err, &reqErr) {
 		writeJSON(w, reqErr.status, errorResponse{Error: reqErr.msg})
+		return
+	}
+
+	// Context errors: not bugs, so not "internal error" + 500.
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		// Our deadline ran out while waiting on something slow (e.g. the
+		// fraud check, an "upstream" service): 504 Gateway Timeout.
+		writeJSON(w, http.StatusGatewayTimeout, errorResponse{Error: "request timed out"})
+		return
+	case errors.Is(err, context.Canceled):
+		// The client disconnected (or the server is force-closing its
+		// connection): nobody will read this response. We still write a
+		// status, so the request log records 499 instead of a false 200.
+		writeJSON(w, statusClientClosedRequest, errorResponse{Error: "request canceled"})
 		return
 	}
 

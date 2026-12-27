@@ -5,11 +5,13 @@ package httpapi_test
 import (
 	"bank"
 	"bank/httpapi"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // newTestAPI returns a fresh bank with two known accounts, wrapped in the
@@ -17,8 +19,14 @@ import (
 // each other. The bank is returned too, to check balances after a request.
 func newTestAPI(t *testing.T) (http.Handler, *bank.Bank) {
 	t.Helper()
+	return newTestAPIWithFraud(t, nil) // no fraud check
+}
 
-	b := bank.NewBank(nil) // no fraud check
+// newTestAPIWithFraud is newTestAPI with a fraud checker (nil = none).
+func newTestAPIWithFraud(t *testing.T, fraud bank.FraudChecker) (http.Handler, *bank.Bank) {
+	t.Helper()
+
+	b := bank.NewBank(fraud)
 
 	if err := b.Open("acc-01", &bank.SavingsAccount{
 		BaseAccount: bank.BaseAccount{Owner: "Alice", Balance: 100000},
@@ -39,8 +47,15 @@ func newTestAPI(t *testing.T) (http.Handler, *bank.Bank) {
 // body may be "" for requests without one.
 func do(t *testing.T, h http.Handler, method, path, body string) *httptest.ResponseRecorder {
 	t.Helper()
+	return doWithContext(t, h, context.Background(), method, path, body)
+}
 
-	req := httptest.NewRequest(method, path, strings.NewReader(body))
+// doWithContext is do with the request's context set to ctx, to simulate a
+// client that disconnects (cancel) or a deadline that runs out.
+func doWithContext(t *testing.T, h http.Handler, ctx context.Context, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+
+	req := httptest.NewRequestWithContext(ctx, method, path, strings.NewReader(body))
 	if body != "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -304,6 +319,62 @@ func TestCreateAccountValidation(t *testing.T) {
 			if ids := b.IDs(); len(ids) != 2 {
 				t.Errorf("accounts after a rejected create = %v, want only acc-01 and acc-02", ids)
 			}
+		})
+	}
+}
+
+// waitForCtx is a fake fraud check that never finishes on its own: it
+// returns only when the request's context ends (like blockingFraudCheck in
+// the bank tests).
+func waitForCtx(ctx context.Context, from, to string, amount int64) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestTransferContextErrors(t *testing.T) {
+	body := `{"from":"acc-01","to":"acc-02","amount_cents":1500}`
+
+	tests := []struct {
+		name       string
+		ctx        func() (context.Context, context.CancelFunc)
+		wantStatus int
+		wantError  string
+	}{
+		{
+			name: "deadline runs out → 504",
+			ctx: func() (context.Context, context.CancelFunc) {
+				return context.WithTimeout(context.Background(), 20*time.Millisecond)
+			},
+			wantStatus: http.StatusGatewayTimeout, wantError: "request timed out",
+		},
+		{
+			name: "client disconnects → 499",
+			ctx: func() (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithCancel(context.Background())
+				time.AfterFunc(20*time.Millisecond, cancel) // the "client" hangs up after 20ms
+				return ctx, cancel
+			},
+			wantStatus: 499, wantError: "request canceled",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h, b := newTestAPIWithFraud(t, waitForCtx)
+			ctx, cancel := tc.ctx()
+			defer cancel()
+
+			rec := doWithContext(t, h, ctx, http.MethodPost, "/transfers", body)
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (body: %q)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if got := decodeJSON(t, rec); got.Error != tc.wantError {
+				t.Errorf("error = %q, want %q", got.Error, tc.wantError)
+			}
+			// The fraud check stopped BEFORE any money moved.
+			checkBalance(t, b, "acc-01", 100000)
+			checkBalance(t, b, "acc-02", 20000)
 		})
 	}
 }

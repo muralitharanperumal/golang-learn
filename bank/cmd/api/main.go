@@ -4,13 +4,35 @@ package main
 import (
 	"bank"
 	"bank/httpapi"
+	"context"
+	"errors"
 	"log"
+	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
 )
 
 func main() {
-	b := bank.NewBank(nil) // no fraud check for now
+	// Structured JSON logs to stdout (Kubernetes collects stdout).
+	// SetDefault also sends the plain log.Printf calls below through it,
+	// so every line the program writes is JSON.
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	slog.SetDefault(logger)
+
+	// Optional slow fraud check, e.g. FRAUD_MAX_DELAY=3s (unset = no check).
+	var fraud bank.FraudChecker
+	if v := os.Getenv("FRAUD_MAX_DELAY"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			log.Fatalf("FRAUD_MAX_DELAY=%q: %v", v, err)
+		}
+		fraud = bank.RandomDelayCheck(d)
+		log.Printf("fraud check enabled: up to %v per transfer", d)
+	}
+	b := bank.NewBank(fraud)
 
 	// Seed accounts (an in-memory bank starts empty every run; a database comes in Lesson 9b).
 	alice := &bank.SavingsAccount{BaseAccount: bank.BaseAccount{Owner: "Alice", Balance: 100000}}
@@ -26,9 +48,59 @@ func main() {
 	if port == "" {
 		port = "8080"
 	}
-	addr := ":" + port
-	log.Printf("listening on %s", addr)
-	// ListenAndServe only returns on failure (e.g. the port is in use), so
-	// whatever it returns is fatal.
-	log.Fatal(http.ListenAndServe(addr, httpapi.NewServer(b)))
+	// An explicit http.Server: http.ListenAndServe has NO timeouts, so slow
+	// or malicious clients could hold connections open forever.
+	srv := &http.Server{
+		Addr: ":" + port,
+		// The router, wrapped in middleware (outermost first):
+		// LogRequests → Recover → router. Recover sits INSIDE the logger,
+		// so a panic becomes a 500 that the request log still records.
+		Handler: httpapi.LogRequests(logger, httpapi.Recover(logger, httpapi.NewServer(b))),
+
+		// Headers must arrive within 5s: the Slowloris fix.
+		ReadHeaderTimeout: 5 * time.Second,
+		// The whole request (headers + body). Our bodies are at most 1 MiB.
+		ReadTimeout: 10 * time.Second,
+		// End of the request headers → end of the response. Must be longer
+		// than the slowest handler (e.g. a slow fraud check), or good
+		// responses get cut off.
+		WriteTimeout: 30 * time.Second,
+		// How long a keep-alive connection may wait for its next request.
+		IdleTimeout: 60 * time.Second,
+	}
+
+	// 1. A context that is canceled on Ctrl+C (SIGINT) or SIGTERM (what
+	//    Kubernetes, Docker and systemd send to stop a process).
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// 2. Run the server in its own goroutine: ListenAndServe blocks, and
+	//    main must stay free to wait for the signal.
+	go func() {
+		log.Printf("listening on %s", srv.Addr)
+		err := srv.ListenAndServe()
+		// 3. After Shutdown, ListenAndServe returns ErrServerClosed: that's
+		//    the normal way it ends, not a failure. Anything else (e.g. the
+		//    port is in use) means we can't run at all.
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("server: %v", err)
+		}
+	}()
+
+	// 4. Wait here until a signal arrives.
+	<-ctx.Done()
+	stop() // restore default signal handling: a SECOND Ctrl+C now kills at once
+	log.Println("shutting down: waiting for in-flight requests (max 10s)")
+
+	// 5. Graceful shutdown: stop accepting new connections, close idle ones,
+	//    and wait for active requests to finish, for up to 10s. Use a NEW
+	//    context: ctx is already canceled, so Shutdown(ctx) wouldn't wait at all.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		// The 10s ran out: some requests were still running. Close them hard.
+		log.Printf("graceful shutdown timed out: %v; closing connections", err)
+		srv.Close()
+	}
+	log.Println("stopped")
 }
