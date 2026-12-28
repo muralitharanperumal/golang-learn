@@ -53,7 +53,11 @@ func NewBank(fraud FraudChecker) *Bank {
 // Balance returns an account's balance in cents. It's the public way for
 // other packages (like httpapi) to read a balance: they can't call the
 // lowercase lock()/balanceLocked() methods.
-func (b *Bank) Balance(id string) (int64, error) {
+//
+// ctx is unused by the in-memory bank (nothing here can block for long),
+// but it's part of the signature so Bank and pgstore.Store have the same
+// methods: a database call DOES need it.
+func (b *Bank) Balance(ctx context.Context, id string) (int64, error) {
 	// No b.mu here: Get takes the bank's read lock itself. Taking b.mu
 	// again here would deadlock, because Go mutexes aren't re-entrant.
 	acc, err := b.Get(id)
@@ -67,7 +71,8 @@ func (b *Bank) Balance(id string) (int64, error) {
 	return acc.balanceLocked(), nil
 }
 
-func (b *Bank) Open(id string, acc BankAccount) error {
+// Open adds a new account under id. ctx: see Balance.
+func (b *Bank) Open(ctx context.Context, id string, acc BankAccount) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if acc == nil {

@@ -28,12 +28,12 @@ func newTestAPIWithFraud(t *testing.T, fraud bank.FraudChecker) (http.Handler, *
 
 	b := bank.NewBank(fraud)
 
-	if err := b.Open("acc-01", &bank.SavingsAccount{
+	if err := b.Open(context.Background(), "acc-01", &bank.SavingsAccount{
 		BaseAccount: bank.BaseAccount{Owner: "Alice", Balance: 100000},
 	}); err != nil {
 		t.Fatalf("setup: Open(acc-01) error = %v", err)
 	}
-	if err := b.Open("acc-02", &bank.CurrentAccount{
+	if err := b.Open(context.Background(), "acc-02", &bank.CurrentAccount{
 		BaseAccount: bank.BaseAccount{Owner: "Bob", Balance: 20000}, // Overdraft 0
 	}); err != nil {
 		t.Fatalf("setup: Open(acc-02) error = %v", err)
@@ -225,7 +225,7 @@ func TestTransferAPI(t *testing.T) {
 // checkBalance fails the test if account id doesn't hold want cents.
 func checkBalance(t *testing.T, b *bank.Bank, id string, want int64) {
 	t.Helper()
-	got, err := b.Balance(id)
+	got, err := b.Balance(context.Background(), id)
 	if err != nil {
 		t.Fatalf("Balance(%s) error = %v", id, err)
 	}

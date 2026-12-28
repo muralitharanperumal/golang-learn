@@ -38,9 +38,9 @@ func main() {
 	bob := &bank.CurrentAccount{BaseAccount: bank.BaseAccount{Owner: "Bob", Balance: 10000}, Overdraft: 20000}
 	frozen := &bank.SavingsAccount{BaseAccount: bank.BaseAccount{Owner: "Frozen", Frozen: true}}
 
-	report("open acc-01", b.Open("acc-01", alice))
-	report("open acc-02", b.Open("acc-02", bob))
-	report("open acc-03", b.Open("acc-03", frozen))
+	report("open acc-01", b.Open(ctx, "acc-01", alice))
+	report("open acc-02", b.Open(ctx, "acc-02", bob))
+	report("open acc-03", b.Open(ctx, "acc-03", frozen))
 
 	report("alice -> bob 600.00", b.Transfer(ctx, "acc-01", "acc-02", 60000))
 	report("alice -> bob 300.00", b.Transfer(ctx, "acc-01", "acc-02", 30000))
@@ -60,8 +60,8 @@ func main() {
 	// Concurrent transfers in both directions, each with its own timeout.
 	prem := &bank.SavingsAccount{BaseAccount: bank.BaseAccount{Owner: "Prem", Balance: 100000}}
 	arun := &bank.SavingsAccount{BaseAccount: bank.BaseAccount{Owner: "Arun", Balance: 100000}}
-	report("open acc-05", b.Open("acc-05", prem))
-	report("open acc-06", b.Open("acc-06", arun))
+	report("open acc-05", b.Open(ctx, "acc-05", prem))
+	report("open acc-06", b.Open(ctx, "acc-06", arun))
 
 	var wg sync.WaitGroup
 	results := make(chan error, 200)

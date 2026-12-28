@@ -149,6 +149,16 @@ func (s *Store) Balance(ctx context.Context, id string) (int64, error) {
 	return balance, nil
 }
 
+// ErrNotImplemented is returned by Transfer until Part 3 writes it.
+var ErrNotImplemented = errors.New("not implemented yet")
+
+// Transfer is a placeholder so Store satisfies httpapi.Store. Part 3
+// replaces it with a real SQL transaction (BEGIN, SELECT ... FOR UPDATE,
+// the Go rules, UPDATE, COMMIT). Until then, POST /transfers is a 500.
+func (s *Store) Transfer(ctx context.Context, fromID, toID string, amount int64) error {
+	return fmt.Errorf("transfer %s -> %s: %w", fromID, toID, ErrNotImplemented)
+}
+
 // SQLSTATE codes we translate. They are part of the SQL standard, so they
 // stay the same across Postgres versions (see "Appendix A. PostgreSQL
 // Error Codes" in the Postgres docs).

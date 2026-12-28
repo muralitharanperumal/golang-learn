@@ -1,4 +1,4 @@
-// Package httpapi exposes a bank.Bank over HTTP as a JSON REST API.
+// Package httpapi exposes a bank over HTTP as a JSON REST API.
 package httpapi
 
 import (
@@ -15,16 +15,30 @@ import (
 	"time"
 )
 
+// Store is what the handlers need from a bank: exactly these three
+// methods, nothing more. It's defined HERE, by the code that uses it
+// ("accept interfaces"), not in package bank or pgstore. Both
+// *bank.Bank (in memory) and *pgstore.Store (Postgres) satisfy it
+// without knowing this interface exists: Go interfaces are implicit.
+//
+// Errors must be the bank's sentinels (bank.ErrAccountNotFound, ...), so
+// writeError can map them to statuses whatever the store is.
+type Store interface {
+	Balance(ctx context.Context, id string) (int64, error)
+	Open(ctx context.Context, id string, acc bank.BankAccount) error
+	Transfer(ctx context.Context, fromID, toID string, amount int64) error
+}
+
 // Server holds what the handlers need. Each request runs in its own
-// goroutine, so everything reachable from here must be safe for concurrent
-// use (the Bank is: it has its own locks).
+// goroutine, so the store must be safe for concurrent use (both are:
+// Bank has its own locks, and *sql.DB is a concurrency-safe pool).
 type Server struct {
-	bank *bank.Bank
+	store Store
 }
 
 // NewServer builds the router and returns it as an http.Handler.
-func NewServer(b *bank.Bank) http.Handler {
-	s := &Server{bank: b}
+func NewServer(store Store) http.Handler {
+	s := &Server{store: store}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /accounts/{id}", s.handleGetAccount)
@@ -66,7 +80,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGetAccount(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id") // the {id} part of the pattern
 
-	balance, err := s.bank.Balance(id)
+	balance, err := s.store.Balance(r.Context(), id)
 	if err != nil {
 		writeError(w, err)
 		return // without this, the code below would ALSO run and write a second response
@@ -94,7 +108,7 @@ func (s *Server) handleTransfer(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), transferTimeout)
 	defer cancel()
 
-	if err := s.bank.Transfer(ctx, req.From, req.To, req.AmountCents); err != nil {
+	if err := s.store.Transfer(ctx, req.From, req.To, req.AmountCents); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -145,7 +159,7 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := s.bank.Open(req.ID, acc); err != nil {
+	if err := s.store.Open(r.Context(), req.ID, acc); err != nil {
 		writeError(w, err) // ErrAccountExists → 409
 		return
 	}

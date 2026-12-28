@@ -1,9 +1,13 @@
 // Command api runs the bank as an HTTP JSON API on $PORT (default 8080).
+//
+// With DATABASE_URL set, accounts live in Postgres; without it, in memory
+// (seeded with two accounts, gone when the process stops).
 package main
 
 import (
 	"bank"
 	"bank/httpapi"
+	"bank/pgstore"
 	"context"
 	"errors"
 	"log"
@@ -32,15 +36,22 @@ func main() {
 		fraud = bank.RandomDelayCheck(d)
 		log.Printf("fraud check enabled: up to %v per transfer", d)
 	}
-	b := bank.NewBank(fraud)
-
-	// Seed accounts (an in-memory bank starts empty every run; a database comes in Lesson 9b).
-	alice := &bank.SavingsAccount{BaseAccount: bank.BaseAccount{Owner: "Alice", Balance: 100000}}
-	bob := &bank.CurrentAccount{BaseAccount: bank.BaseAccount{Owner: "Bob", Balance: 20000}, Overdraft: 10000}
-	for id, acc := range map[string]bank.BankAccount{"acc-01": alice, "acc-02": bob} {
-		if err := b.Open(id, acc); err != nil {
-			log.Fatalf("seed %s: %v", id, err) // can't start without them: exit
+	// Pick the store. Everything after this line only sees httpapi.Store.
+	var store httpapi.Store
+	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
+		connectCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		db, err := pgstore.Connect(connectCtx, dsn)
+		cancel()
+		if err != nil {
+			// Never log the DSN itself: it contains the password.
+			log.Fatalf("database: %v", err)
 		}
+		defer db.Close() // runs after the graceful shutdown below: requests finish first
+		store = pgstore.New(db)
+		log.Printf("store: postgres")
+	} else {
+		store = newMemoryStore(fraud)
+		log.Printf("store: in memory (set DATABASE_URL to use Postgres)")
 	}
 
 	// Config from the environment (12-factor style; Docker/k8s set env vars).
@@ -55,7 +66,7 @@ func main() {
 		// The router, wrapped in middleware (outermost first):
 		// LogRequests → Recover → router. Recover sits INSIDE the logger,
 		// so a panic becomes a 500 that the request log still records.
-		Handler: httpapi.LogRequests(logger, httpapi.Recover(logger, httpapi.NewServer(b))),
+		Handler: httpapi.LogRequests(logger, httpapi.Recover(logger, httpapi.NewServer(store))),
 
 		// Headers must arrive within 5s: the Slowloris fix.
 		ReadHeaderTimeout: 5 * time.Second,
@@ -104,3 +115,24 @@ func main() {
 	}
 	log.Println("stopped")
 }
+
+// newMemoryStore is an in-memory bank with two seed accounts: it starts
+// empty every run, unlike the database.
+func newMemoryStore(fraud bank.FraudChecker) *bank.Bank {
+	b := bank.NewBank(fraud)
+	alice := &bank.SavingsAccount{BaseAccount: bank.BaseAccount{Owner: "Alice", Balance: 100000}}
+	bob := &bank.CurrentAccount{BaseAccount: bank.BaseAccount{Owner: "Bob", Balance: 20000}, Overdraft: 10000}
+	for id, acc := range map[string]bank.BankAccount{"acc-01": alice, "acc-02": bob} {
+		if err := b.Open(context.Background(), id, acc); err != nil {
+			log.Fatalf("seed %s: %v", id, err) // can't start without them: exit
+		}
+	}
+	return b
+}
+
+// Compile-time checks: the build fails right here if either store stops
+// satisfying httpapi.Store (e.g. someone changes a method's signature).
+var (
+	_ httpapi.Store = (*bank.Bank)(nil)
+	_ httpapi.Store = (*pgstore.Store)(nil)
+)

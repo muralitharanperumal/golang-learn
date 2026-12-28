@@ -27,7 +27,7 @@ func newTestBank(t *testing.T, fraud FraudChecker) (*Bank, *SavingsAccount, *Cur
 		"frz": frz,
 	}
 	for id, acc := range accounts {
-		if err := b.Open(id, acc); err != nil {
+		if err := b.Open(context.Background(), id, acc); err != nil {
 			t.Fatalf("setup: Open(%q) error = %v", id, err)
 		}
 	}
