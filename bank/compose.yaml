@@ -1,0 +1,35 @@
+# Local development database for the bank. NOT for production:
+# the password is in plain sight and the superuser is used for setup.
+#
+#   docker compose up -d --wait    start (and wait until healthy)
+#   docker compose down            stop (data is kept in the volume)
+#   docker compose down -v         stop AND delete the data (fresh start)
+
+services:
+  db:
+    image: postgres:17 # pin the major version: 18 would change the data layout
+    container_name: bank-db
+    environment:
+      POSTGRES_USER: bank # becomes a SUPERUSER: for setup only, not for the app
+      POSTGRES_PASSWORD: bank # local dev only; real secrets come from env / k8s Secrets
+      POSTGRES_DB: bank
+    ports:
+      # host 5434 → container 5432. 5434 avoids clashing with other local
+      # Postgres containers (5432/5433 are taken on this Mac);
+      # 127.0.0.1 = reachable only from this Mac.
+      - "127.0.0.1:5434:5432"
+    volumes:
+      # Named volume: the data survives `down` and container restarts.
+      - bank-db-data:/var/lib/postgresql/data
+      # SQL files here run ONCE, when the data volume is first created
+      # (Step 2 puts the schema here).
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      # "healthy" = Postgres accepts connections, not just "container started".
+      test: ["CMD-SHELL", "pg_isready -U bank -d bank"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  bank-db-data:

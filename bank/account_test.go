@@ -128,3 +128,76 @@ func TestStatementIsCopy(t *testing.T) {
 		t.Errorf("after changing the statement, History[0] = %+v, want %+v (Statement must return a copy)", got, want)
 	}
 }
+
+// TestFrozenBlocksAllKinds: EVERY kind of account refuses deposits and
+// withdrawals while frozen. Each kind has its own withdrawLocked, so each
+// must call checkActive: add new kinds to this table so a forgotten check
+// fails here.
+func TestFrozenBlocksAllKinds(t *testing.T) {
+	kinds := []struct {
+		name string
+		acc  func() BankAccount // a fresh, FROZEN account with 10000
+	}{
+		{"savings", func() BankAccount {
+			return &SavingsAccount{BaseAccount: BaseAccount{Balance: 10000, Frozen: true}}
+		}},
+		{"current", func() BankAccount {
+			return &CurrentAccount{BaseAccount: BaseAccount{Balance: 10000, Frozen: true}, Overdraft: 5000}
+		}},
+	}
+	ops := []struct {
+		name string
+		do   func(BankAccount) error
+	}{
+		{"deposit", func(a BankAccount) error { return a.Deposit(100) }},
+		{"withdraw", func(a BankAccount) error { return a.Withdraw(100) }},
+	}
+
+	for _, k := range kinds {
+		for _, op := range ops {
+			t.Run(k.name+"/"+op.name, func(t *testing.T) {
+				acc := k.acc()
+				if err := op.do(acc); !errors.Is(err, ErrAccountFrozen) {
+					t.Fatalf("%s on a frozen %s: error = %v, want ErrAccountFrozen", op.name, k.name, err)
+				}
+				acc.lock()
+				balance := acc.balanceLocked()
+				acc.unlock()
+				if balance != 10000 {
+					t.Errorf("balance = %d, want 10000 (unchanged)", balance)
+				}
+			})
+		}
+	}
+}
+
+// TestFreezeAtRuntime: the reason frozen is a field. The same account value
+// is frozen, refused, unfrozen and works again; no new object needed.
+func TestFreezeAtRuntime(t *testing.T) {
+	acc := &SavingsAccount{BaseAccount: BaseAccount{Owner: "Alice", Balance: 10000}}
+
+	if err := acc.Withdraw(1000); err != nil {
+		t.Fatalf("before freezing: Withdraw error = %v", err)
+	}
+
+	acc.Freeze()
+	if err := acc.Withdraw(1000); !errors.Is(err, ErrAccountFrozen) {
+		t.Fatalf("while frozen: Withdraw error = %v, want ErrAccountFrozen", err)
+	}
+	if got := acc.Describe(); got != "Savings Alice : 90.00 (frozen)" {
+		t.Errorf("Describe() = %q, want it to say (frozen)", got)
+	}
+
+	acc.Unfreeze()
+	if err := acc.Withdraw(1000); err != nil {
+		t.Fatalf("after unfreezing: Withdraw error = %v", err)
+	}
+	if acc.Balance != 8000 {
+		t.Errorf("balance = %d, want 8000 (two withdrawals of 1000)", acc.Balance)
+	}
+
+	// The savings rules survive freezing: unlike the old FrozenAccount type.
+	if err := acc.Withdraw(SavingsWithdrawalLimit + 1); !errors.Is(err, ErrWithdrawalLimit) {
+		t.Errorf("Withdraw over the limit: error = %v, want ErrWithdrawalLimit", err)
+	}
+}

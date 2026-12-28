@@ -43,6 +43,10 @@ type BaseAccount struct {
 	mu      sync.Mutex
 	Owner   string
 	Balance int64
+	// Frozen is STATE, not a type: any kind of account can be frozen and
+	// unfrozen at any time. A frozen account accepts no deposits and no
+	// withdrawals (so no transfers in or out).
+	Frozen  bool
 	History []Transaction
 }
 
@@ -53,6 +57,39 @@ func (b *BaseAccount) owner() string { return b.Owner }
 
 // caller must hold b.mu
 func (b *BaseAccount) balanceLocked() int64 { return b.Balance }
+
+// Freeze stops all money movement on the account until Unfreeze.
+func (b *BaseAccount) Freeze() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.Frozen = true
+}
+
+// Unfreeze allows money movement again.
+func (b *BaseAccount) Unfreeze() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.Frozen = false
+}
+
+// checkActive is the ONE place the frozen rule lives. Every kind's
+// depositLocked and withdrawLocked must call it.
+// caller must hold b.mu
+func (b *BaseAccount) checkActive() error {
+	if b.Frozen {
+		return ErrAccountFrozen
+	}
+	return nil
+}
+
+// frozenTag adds " (frozen)" to Describe output.
+// caller must hold b.mu
+func (b *BaseAccount) frozenTag() string {
+	if b.Frozen {
+		return " (frozen)"
+	}
+	return ""
+}
 
 // record appends to the history. Call it only after a successful change.
 // caller must hold b.mu
@@ -78,6 +115,9 @@ func (b *BaseAccount) depositLocked(amount int64) error {
 	if amount <= 0 {
 		return ErrInvalidAmount
 	}
+	if err := b.checkActive(); err != nil {
+		return err
+	}
 	b.Balance += amount
 	b.record(TxDeposit, amount)
 	return nil
@@ -87,6 +127,9 @@ func (b *BaseAccount) depositLocked(amount int64) error {
 func (b *BaseAccount) withdrawLocked(amount int64) error {
 	if amount <= 0 {
 		return ErrInvalidAmount
+	}
+	if err := b.checkActive(); err != nil {
+		return err
 	}
 	if amount > b.Balance {
 		return &InsufficientFundsError{Needed: amount, Available: b.Balance}
@@ -108,26 +151,6 @@ func (b *BaseAccount) Withdraw(amount int64) error {
 	return b.withdrawLocked(amount)
 }
 
-// FrozenAccount accepts no deposits.
-type FrozenAccount struct {
-	BaseAccount
-}
-
-// caller must hold f.mu
-func (f *FrozenAccount) depositLocked(amount int64) error {
-	return ErrAccountFrozen
-}
-
-func (f *FrozenAccount) Deposit(amount int64) error {
-	return f.depositLocked(amount)
-}
-
-func (f *FrozenAccount) Describe() string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return fmt.Sprintf("Frozen Account %s : %s", f.Owner, FormatCents(f.Balance))
-}
-
 // SavingsAccount allows at most 500.00 per withdrawal.
 type SavingsAccount struct {
 	BaseAccount
@@ -140,6 +163,11 @@ const SavingsWithdrawalLimit = 50000 // 500.00
 func (s *SavingsAccount) withdrawLocked(amount int64) error {
 	if amount <= 0 {
 		return ErrInvalidAmount
+	}
+	// Savings has its OWN withdrawLocked (it overrides BaseAccount's), so
+	// it must check frozen itself: the promoted one never runs here.
+	if err := s.checkActive(); err != nil {
+		return err
 	}
 	if amount > SavingsWithdrawalLimit {
 		return ErrWithdrawalLimit
@@ -161,7 +189,7 @@ func (s *SavingsAccount) Withdraw(amount int64) error {
 func (s *SavingsAccount) Describe() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return fmt.Sprintf("Savings %s : %s", s.Owner, FormatCents(s.Balance))
+	return fmt.Sprintf("Savings %s : %s%s", s.Owner, FormatCents(s.Balance), s.frozenTag())
 }
 
 // CurrentAccount may go negative, down to -Overdraft.
@@ -174,6 +202,10 @@ type CurrentAccount struct {
 func (c *CurrentAccount) withdrawLocked(amount int64) error {
 	if amount <= 0 {
 		return ErrInvalidAmount
+	}
+	// Same as savings: an override must check frozen itself.
+	if err := c.checkActive(); err != nil {
+		return err
 	}
 	balanceAfter := c.Balance - amount
 	if balanceAfter < -c.Overdraft {
@@ -193,7 +225,7 @@ func (c *CurrentAccount) Withdraw(amount int64) error {
 func (c *CurrentAccount) Describe() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return fmt.Sprintf("Current %s : %s", c.Owner, FormatCents(c.Balance))
+	return fmt.Sprintf("Current %s : %s%s", c.Owner, FormatCents(c.Balance), c.frozenTag())
 }
 
 // Transfer moves money between two accounts WITHOUT isolation: each step

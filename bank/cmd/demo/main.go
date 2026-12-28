@@ -36,7 +36,7 @@ func main() {
 
 	alice := &bank.SavingsAccount{BaseAccount: bank.BaseAccount{Owner: "Alice", Balance: 100000}}
 	bob := &bank.CurrentAccount{BaseAccount: bank.BaseAccount{Owner: "Bob", Balance: 10000}, Overdraft: 20000}
-	frozen := &bank.FrozenAccount{BaseAccount: bank.BaseAccount{Owner: "Frozen"}}
+	frozen := &bank.SavingsAccount{BaseAccount: bank.BaseAccount{Owner: "Frozen", Frozen: true}}
 
 	report("open acc-01", b.Open("acc-01", alice))
 	report("open acc-02", b.Open("acc-02", bob))

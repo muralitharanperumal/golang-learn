@@ -11,14 +11,15 @@ import (
 
 // newTestBank builds a fresh bank with three known accounts.
 // Call it once per test row so rows can't affect each other.
-func newTestBank(t *testing.T, fraud FraudChecker) (*Bank, *SavingsAccount, *CurrentAccount, *FrozenAccount) {
+func newTestBank(t *testing.T, fraud FraudChecker) (*Bank, *SavingsAccount, *CurrentAccount, *SavingsAccount) {
 	t.Helper() // a failure here is reported at the caller's line
 
 	b := NewBank(fraud) // nil = no fraud check
 
 	sav := &SavingsAccount{BaseAccount: BaseAccount{Owner: "sav", Balance: 100000}}
 	cur := &CurrentAccount{BaseAccount: BaseAccount{Owner: "cur", Balance: 20000}, Overdraft: 0}
-	frz := &FrozenAccount{BaseAccount: BaseAccount{Owner: "frz", Balance: 0}}
+	// Frozen is now a field: a frozen SAVINGS account, like Carol in the DB.
+	frz := &SavingsAccount{BaseAccount: BaseAccount{Owner: "frz", Balance: 0, Frozen: true}}
 
 	accounts := map[string]BankAccount{
 		"sav": sav,
@@ -64,6 +65,11 @@ func TestBankTransfer(t *testing.T) {
 		// compensation must put the money back.
 		{name: "receiver frozen is rolled back", from: "cur", to: "frz", amount: 5000,
 			wantErr: ErrAccountFrozen, wantFrom: 20000, wantTo: 0},
+		// New with frozen-as-a-field: money can't LEAVE a frozen account
+		// either. frz has 0, so this also proves frozen is checked BEFORE
+		// the balance (otherwise: insufficient funds).
+		{name: "sender frozen", from: "frz", to: "sav", amount: 100,
+			wantErr: ErrAccountFrozen, wantFrom: 0, wantTo: 100000},
 	}
 
 	for _, tc := range tests {
