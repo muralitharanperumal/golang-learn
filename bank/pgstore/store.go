@@ -21,12 +21,14 @@ import (
 // Store reads and writes accounts in Postgres. Safe for use by many
 // goroutines, because *sql.DB is.
 type Store struct {
-	db *sql.DB
+	db    *sql.DB
+	fraud bank.FraudChecker // may be nil: no fraud check
 }
 
 // New wraps a pool the caller owns: the caller opens it and closes it.
-func New(db *sql.DB) *Store {
-	return &Store{db: db}
+// fraud may be nil, which means transfers are not fraud-checked.
+func New(db *sql.DB, fraud bank.FraudChecker) *Store {
+	return &Store{db: db, fraud: fraud}
 }
 
 // Connect opens a pool with sensible limits and checks it with a ping.
@@ -121,20 +123,35 @@ func (s *Store) Open(ctx context.Context, id string, acc bank.BankAccount) error
 // Get loads one account. The result is a fresh Go value, a COPY of the
 // row: changing it does not change the database.
 func (s *Store) Get(ctx context.Context, id string) (bank.BankAccount, error) {
-	var r row
-	err := s.db.QueryRowContext(ctx,
-		`SELECT kind, owner, balance_cents, overdraft_cents, frozen
-		   FROM accounts WHERE id = $1`, id,
-	).Scan(&r.kind, &r.owner, &r.balance, &r.overdraft, &r.frozen)
-	if err != nil {
-		return nil, fmt.Errorf("get %s: %w", id, mapErr(err))
-	}
-
-	acc, err := fromRow(r)
+	acc, err := loadAccount(ctx, s.db, id, "")
 	if err != nil {
 		return nil, fmt.Errorf("get %s: %w", id, err)
 	}
 	return acc, nil
+}
+
+// querier is what loadAccount needs: both *sql.DB (no transaction) and
+// *sql.Tx (inside one) have this method, so loadAccount works with
+// either. Another small interface, defined where it's used.
+type querier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// loadAccount reads one row and turns it into a Go account. lock is ""
+// for a plain read, or "FOR UPDATE" to lock the row until the
+// transaction ends (only meaningful when q is a *sql.Tx).
+func loadAccount(ctx context.Context, q querier, id, lock string) (bank.BankAccount, error) {
+	var r row
+	// lock is one of two constants from this file, never user input, so
+	// adding it to the SQL text is safe. Values (id) always go in as $1.
+	err := q.QueryRowContext(ctx,
+		`SELECT kind, owner, balance_cents, overdraft_cents, frozen
+		   FROM accounts WHERE id = $1 `+lock, id,
+	).Scan(&r.kind, &r.owner, &r.balance, &r.overdraft, &r.frozen)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	return fromRow(r)
 }
 
 // Balance reads only the balance: one column, no Go account needed.
@@ -149,14 +166,102 @@ func (s *Store) Balance(ctx context.Context, id string) (int64, error) {
 	return balance, nil
 }
 
-// ErrNotImplemented is returned by Transfer until Part 3 writes it.
-var ErrNotImplemented = errors.New("not implemented yet")
+// Transfer moves money between two accounts in ONE database transaction:
+//
+//	BEGIN
+//	SELECT ... FOR UPDATE   both rows, smaller ID first (no deadlocks)
+//	bank.Move               the Go rules, on the fresh, locked values
+//	UPDATE x2               write the new balances
+//	COMMIT                  both changes at once, or (any error) neither
+//
+// Another Transfer touching the same accounts waits at the SELECT until
+// this one commits, then reads the new balances: no lost updates, even
+// across several API processes.
+func (s *Store) Transfer(ctx context.Context, fromID, toID string, amount int64) (err error) {
+	// One wrap for every error below: a named result plus a deferred
+	// func that runs on every return.
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("transfer %s -> %s: %w", fromID, toID, err)
+		}
+	}()
 
-// Transfer is a placeholder so Store satisfies httpapi.Store. Part 3
-// replaces it with a real SQL transaction (BEGIN, SELECT ... FOR UPDATE,
-// the Go rules, UPDATE, COMMIT). Until then, POST /transfers is a 500.
-func (s *Store) Transfer(ctx context.Context, fromID, toID string, amount int64) error {
-	return fmt.Errorf("transfer %s -> %s: %w", fromID, toID, ErrNotImplemented)
+	// Cheap checks first: no database work for requests that can't succeed.
+	if fromID == toID {
+		return bank.ErrSameAccount
+	}
+	if amount <= 0 {
+		return bank.ErrInvalidAmount
+	}
+
+	// Slow, cancellable work BEFORE BEGIN: never hold row locks while
+	// waiting on another service (every transfer on these accounts would
+	// queue behind us). The same rule as Bank.Transfer's mutexes.
+	if s.fraud != nil {
+		if err := s.fraud(ctx, fromID, toID, amount); err != nil {
+			return err
+		}
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil) // nil: the default isolation, READ COMMITTED
+	if err != nil {
+		return err
+	}
+	// On EVERY return path, end the transaction: an error leaves it
+	// aborted (Demo 6), and only Rollback ends it and frees the
+	// connection. After a successful Commit, this does nothing.
+	defer tx.Rollback()
+
+	// Lock ordering: always the smaller ID first, whatever the direction.
+	first, second := fromID, toID
+	if toID < fromID {
+		first, second = toID, fromID
+	}
+	locked := make(map[string]bank.BankAccount, 2)
+	for _, id := range []string{first, second} {
+		acc, err := loadAccount(ctx, tx, id, "FOR UPDATE")
+		if err != nil {
+			return err // e.g. ErrAccountNotFound, from mapErr
+		}
+		locked[id] = acc
+	}
+	from, to := locked[fromID], locked[toID]
+
+	// The business rules, in Go, on values read UNDER the lock (Demo 4).
+	if err := bank.Move(from, to, amount); err != nil {
+		return err // e.g. ErrAccountFrozen; the deferred Rollback undoes nothing yet
+	}
+
+	if err := saveBalance(ctx, tx, fromID, from); err != nil {
+		return err
+	}
+	if err := saveBalance(ctx, tx, toID, to); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// saveBalance writes an account's (new) balance inside tx.
+//
+// It does NOT use mapErr: a CHECK violation here (23514) means Go approved
+// a balance the database refuses, so the bug is OURS. It must stay a 500,
+// not become a 400 "invalid data" blaming the client.
+func saveBalance(ctx context.Context, tx *sql.Tx, id string, acc bank.BankAccount) error {
+	r, err := toRow(acc)
+	if err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx,
+		`UPDATE accounts SET balance_cents = $1 WHERE id = $2`, r.balance, id)
+	if err != nil {
+		return err
+	}
+	// No error does NOT mean a row changed (Demo 5). The row is locked,
+	// so this "can't happen"; if it ever does, fail loudly.
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return fmt.Errorf("update %s: %d rows changed, want 1 (err %v)", id, n, err)
+	}
+	return nil
 }
 
 // SQLSTATE codes we translate. They are part of the SQL standard, so they
@@ -189,6 +294,8 @@ func mapErr(err error) error {
 			// stays in the chain, so the log shows the constraint name.
 			return fmt.Errorf("%w: %w", bank.ErrAccountExists, err)
 		case sqlstateCheckViolation:
+			// Right for Open (the client sent the bad values). Transfer's
+			// UPDATEs don't come through here: see saveBalance.
 			return fmt.Errorf("%w: %w", bank.ErrInvalidData, err)
 		}
 	}

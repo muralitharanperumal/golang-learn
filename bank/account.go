@@ -253,6 +253,24 @@ func Transfer(from, to BankAccount, amount int64) error {
 	return nil
 }
 
+// Move applies a transfer's business rules (amount, frozen, savings
+// limit, overdraft) to two accounts that NO other goroutine can reach,
+// such as fresh copies loaded from a database whose rows the caller has
+// already locked. The database lock gives the isolation; Move gives the
+// rules, exactly the same ones Bank.Transfer uses. On error, neither
+// account is changed.
+//
+// It still takes the two Go locks, so the "caller must hold the lock"
+// rule of transferLocked stays true. Nobody else has these values, so the
+// locks never wait, and their order doesn't matter.
+func Move(from, to BankAccount, amount int64) error {
+	from.lock()
+	defer from.unlock()
+	to.lock()
+	defer to.unlock()
+	return transferLocked(from, to, amount)
+}
+
 // transferLocked does the money movement. The caller must already hold
 // BOTH accounts' locks, so it uses the ...Locked methods (the normal
 // Withdraw/Deposit would try to lock again and deadlock), and owner()

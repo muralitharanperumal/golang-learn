@@ -29,7 +29,7 @@ func main() {
 		log.Fatal(err)
 	}
 	defer db.Close()
-	store := pgstore.New(db)
+	store := pgstore.New(db, nil)
 
 	// 1. Open: Go value -> INSERT. The Go type decides the kind column.
 	dave := &bank.SavingsAccount{BaseAccount: bank.BaseAccount{Owner: "Dave", Balance: 2500}}

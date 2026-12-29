@@ -47,7 +47,7 @@ func main() {
 			log.Fatalf("database: %v", err)
 		}
 		defer db.Close() // runs after the graceful shutdown below: requests finish first
-		store = pgstore.New(db)
+		store = pgstore.New(db, fraud)
 		log.Printf("store: postgres")
 	} else {
 		store = newMemoryStore(fraud)

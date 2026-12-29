@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"testing"
 	"time"
 )
@@ -71,7 +72,7 @@ func newTestStore(t *testing.T) (*pgstore.Store, string) {
 		n, _ := res.RowsAffected()
 		t.Logf("cleanup: deleted %d test row(s)", n)
 	})
-	return pgstore.New(db), prefix
+	return pgstore.New(db, nil), prefix
 }
 
 func savings(owner string, balance int64, frozen bool) *bank.SavingsAccount {
@@ -238,4 +239,196 @@ func TestContextCanceled(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("Get with a canceled ctx: error = %v, want context.Canceled", err)
 	}
+}
+
+// openAll opens accounts under prefix+name and fails the test on error.
+func openAll(t *testing.T, store *pgstore.Store, prefix string, accs map[string]bank.BankAccount) {
+	t.Helper()
+	for name, acc := range accs {
+		if err := store.Open(context.Background(), prefix+name, acc); err != nil {
+			t.Fatalf("setup: Open(%s): %v", name, err)
+		}
+	}
+}
+
+// balanceOf reads a balance and fails the test on error.
+func balanceOf(t *testing.T, store *pgstore.Store, id string) int64 {
+	t.Helper()
+	b, err := store.Balance(context.Background(), id)
+	if err != nil {
+		t.Fatalf("Balance(%s): %v", id, err)
+	}
+	return b
+}
+
+// TestTransferRules: the same rules as the in-memory bank, through the
+// database. Every row gets FRESH accounts (its own prefix), so rows
+// can't affect each other.
+func TestTransferRules(t *testing.T) {
+	store, prefix := newTestStore(t)
+	ctx := context.Background()
+
+	tests := []struct {
+		name     string
+		from, to string
+		amount   int64
+		wantErr  error // nil = must succeed
+		wantFrom int64
+		wantTo   int64
+	}{
+		{name: "ok", from: "sav", to: "cur", amount: 2500, wantFrom: 7500, wantTo: 2500},
+		{name: "current into overdraft", from: "cur", to: "sav", amount: 4000, wantFrom: -4000, wantTo: 14000},
+		{name: "savings limit", from: "sav", to: "cur", amount: 60000, wantErr: bank.ErrWithdrawalLimit, wantFrom: 10000, wantTo: 0},
+		{name: "insufficient funds", from: "sav", to: "cur", amount: 20000, wantErr: bank.ErrInsufficientFunds, wantFrom: 10000, wantTo: 0},
+		{name: "past overdraft", from: "cur", to: "sav", amount: 5001, wantErr: bank.ErrOverdraftLimit, wantFrom: 0, wantTo: 10000},
+		{name: "sender frozen", from: "frz", to: "sav", amount: 100, wantErr: bank.ErrAccountFrozen, wantFrom: 500, wantTo: 10000},
+		{name: "receiver frozen", from: "sav", to: "frz", amount: 100, wantErr: bank.ErrAccountFrozen, wantFrom: 10000, wantTo: 500},
+		{name: "zero amount", from: "sav", to: "cur", amount: 0, wantErr: bank.ErrInvalidAmount, wantFrom: 10000, wantTo: 0},
+		{name: "same account", from: "sav", to: "sav", amount: 100, wantErr: bank.ErrSameAccount, wantFrom: 10000, wantTo: 10000},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := fmt.Sprintf("%s%d-", prefix, i) // fresh accounts for this row
+			openAll(t, store, p, map[string]bank.BankAccount{
+				"sav": savings("Sam", 10000, false),
+				"cur": current("Cal", 0, 5000),
+				"frz": savings("Fro", 500, true),
+			})
+
+			err := store.Transfer(ctx, p+tt.from, p+tt.to, tt.amount)
+			if tt.wantErr == nil && err != nil {
+				t.Fatalf("Transfer: unexpected error %v", err)
+			}
+			if tt.wantErr != nil && !errors.Is(err, tt.wantErr) {
+				t.Fatalf("Transfer: error = %v, want %v", err, tt.wantErr)
+			}
+			// On every error the transaction must have been rolled back:
+			// both balances exactly as they started.
+			if got := balanceOf(t, store, p+tt.from); got != tt.wantFrom {
+				t.Errorf("from balance = %d, want %d", got, tt.wantFrom)
+			}
+			if got := balanceOf(t, store, p+tt.to); got != tt.wantTo {
+				t.Errorf("to balance = %d, want %d", got, tt.wantTo)
+			}
+		})
+	}
+
+	t.Run("unknown account", func(t *testing.T) {
+		p := prefix + "u-"
+		openAll(t, store, p, map[string]bank.BankAccount{"sav": savings("Sam", 10000, false)})
+		for _, dir := range [][2]string{{"sav", "nope"}, {"nope", "sav"}} {
+			err := store.Transfer(ctx, p+dir[0], p+dir[1], 100)
+			if !errors.Is(err, bank.ErrAccountNotFound) {
+				t.Errorf("%s -> %s: error = %v, want ErrAccountNotFound", dir[0], dir[1], err)
+			}
+		}
+		if got := balanceOf(t, store, p+"sav"); got != 10000 {
+			t.Errorf("sav balance = %d, want 10000 (unchanged)", got)
+		}
+	})
+}
+
+// TestTransferConcurrentDrain: the lost-update test. 100 transfers of 1.00
+// race to drain an account holding 50.00. Exactly 50 may succeed: every
+// success must be counted, and no money may be paid out twice.
+func TestTransferConcurrentDrain(t *testing.T) {
+	store, prefix := newTestStore(t)
+	openAll(t, store, prefix, map[string]bank.BankAccount{
+		"src": current("Src", 5000, 0), // current: no 500.00 limit in the way
+		"dst": current("Dst", 0, 0),
+	})
+
+	const n, amount = 100, 100
+	var (
+		wg        sync.WaitGroup
+		mu        sync.Mutex
+		succeeded int
+		refused   int
+		other     []error
+	)
+	for range n {
+		wg.Go(func() {
+			err := store.Transfer(context.Background(), prefix+"src", prefix+"dst", amount)
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err == nil:
+				succeeded++
+			case errors.Is(err, bank.ErrOverdraftLimit):
+				refused++
+			default:
+				other = append(other, err)
+			}
+		})
+	}
+	wg.Wait()
+
+	for _, err := range other {
+		t.Errorf("unexpected error: %v", err)
+	}
+	if succeeded != 50 || refused != 50 {
+		t.Errorf("succeeded = %d, refused = %d, want 50 and 50", succeeded, refused)
+	}
+	src, dst := balanceOf(t, store, prefix+"src"), balanceOf(t, store, prefix+"dst")
+	if src != 5000-int64(succeeded)*amount || dst != int64(succeeded)*amount {
+		t.Errorf("src = %d, dst = %d after %d successful transfers of %d: money was lost or created",
+			src, dst, succeeded, amount)
+	}
+	t.Logf("succeeded=%d refused=%d src=%d dst=%d", succeeded, refused, src, dst)
+}
+
+// TestTransferConcurrentBothWays: 200 transfers in BOTH directions at once.
+// Checks the exact books (every success counted on both sides), the
+// total, and that lock ordering means no deadlocks.
+func TestTransferConcurrentBothWays(t *testing.T) {
+	store, prefix := newTestStore(t)
+	openAll(t, store, prefix, map[string]bank.BankAccount{
+		"a": current("Ann", 10000, 0),
+		"b": current("Ben", 10000, 0),
+	})
+
+	const n, amount = 200, 300
+	var (
+		wg         sync.WaitGroup
+		mu         sync.Mutex
+		aToB, bToA int // successful transfers per direction
+		refused    int
+		unexpected []error
+	)
+	for i := range n {
+		from, to := "a", "b"
+		if i%2 == 1 {
+			from, to = "b", "a"
+		}
+		wg.Go(func() {
+			err := store.Transfer(context.Background(), prefix+from, prefix+to, amount)
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err == nil && from == "a":
+				aToB++
+			case err == nil:
+				bToA++
+			case errors.Is(err, bank.ErrOverdraftLimit):
+				refused++ // fine: that side ran dry for a moment
+			default:
+				unexpected = append(unexpected, err) // e.g. a deadlock (40P01)
+			}
+		})
+	}
+	wg.Wait()
+
+	for _, err := range unexpected {
+		t.Errorf("unexpected error: %v", err)
+	}
+	a, b := balanceOf(t, store, prefix+"a"), balanceOf(t, store, prefix+"b")
+	wantA := 10000 - int64(aToB)*amount + int64(bToA)*amount
+	wantB := 10000 + int64(aToB)*amount - int64(bToA)*amount
+	if a != wantA || b != wantB {
+		t.Errorf("a = %d, b = %d, want %d and %d (from %d a->b and %d b->a)", a, b, wantA, wantB, aToB, bToA)
+	}
+	if a+b != 20000 {
+		t.Errorf("total = %d, want 20000", a+b)
+	}
+	t.Logf("a->b=%d b->a=%d refused=%d a=%d b=%d", aToB, bToA, refused, a, b)
 }
