@@ -223,6 +223,8 @@ var errorStatuses = []struct {
 	{bank.ErrWithdrawalLimit, http.StatusUnprocessableEntity},
 	{bank.ErrOverdraftLimit, http.StatusUnprocessableEntity},
 	{bank.ErrAccountFrozen, http.StatusUnprocessableEntity},
+	// 503: temporarily unable; nothing happened, safe to retry later
+	{bank.ErrBusy, http.StatusServiceUnavailable},
 }
 
 const (
@@ -316,6 +318,12 @@ func writeError(w http.ResponseWriter, err error) {
 			// Send the sentinel's short message, NOT err.Error(): the full
 			// chain can include internal details such as another
 			// customer's name ("transfer to Bob (rolled back): ...").
+			if e.status == http.StatusServiceUnavailable {
+				// Tells clients (and proxies) how long to wait before
+				// retrying: 1 second. Must be set before writeJSON
+				// writes the status line (headers, then status, then body).
+				w.Header().Set("Retry-After", "1")
+			}
 			writeJSON(w, e.status, errorResponse{Error: e.err.Error()})
 			return
 		}

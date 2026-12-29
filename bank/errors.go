@@ -16,6 +16,10 @@ var (
 	ErrAccountNotFound   = errors.New("account not found")
 	ErrInvalidData       = errors.New("invalid input data")
 	ErrSameAccount       = errors.New("cannot transfer to the same account")
+	// ErrBusy: the request could not get its locks in time (a lock timeout,
+	// or deadlocks that kept happening). Nothing was changed, so the
+	// client may safely try again a little later.
+	ErrBusy = errors.New("busy, try again shortly")
 )
 
 // InsufficientFundsError carries the amounts, for callers that want them

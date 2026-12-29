@@ -11,6 +11,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
+	"math/rand/v2"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -203,6 +205,37 @@ func (s *Store) Transfer(ctx context.Context, fromID, toID string, amount int64)
 		}
 	}
 
+	// The database part may hit a deadlock with some OTHER code that locks
+	// the same rows in a different order (e.g. a batch job). Postgres then
+	// rolls our transaction back completely: nothing happened, the outcome
+	// is KNOWN, so trying again is safe. (Unlike a timeout, where we can't
+	// know whether the commit happened.)
+	for attempt := 1; ; attempt++ {
+		err = s.transferOnce(ctx, fromID, toID, amount)
+		if !isPgCode(err, sqlstateDeadlock) {
+			return err // success, or any error that a retry won't fix
+		}
+		if attempt == maxAttempts {
+			// Still deadlocking: give up with a "try again later" error,
+			// keeping the original in the chain for the logs.
+			return fmt.Errorf("%w: deadlock %d times: %w", bank.ErrBusy, attempt, err)
+		}
+		slog.Warn("transfer deadlock, retrying", "from", fromID, "to", toID, "attempt", attempt)
+
+		// Jitter: a random 10-50ms pause, so the two transactions that just
+		// collided don't retry at the same instant and collide again. The
+		// select keeps the pause cancellable, like RandomDelayCheck.
+		pause := time.Duration(10+rand.IntN(41)) * time.Millisecond
+		select {
+		case <-time.After(pause):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// transferOnce is ONE attempt: one transaction, from BEGIN to COMMIT.
+func (s *Store) transferOnce(ctx context.Context, fromID, toID string, amount int64) error {
 	tx, err := s.db.BeginTx(ctx, nil) // nil: the default isolation, READ COMMITTED
 	if err != nil {
 		return err
@@ -211,6 +244,14 @@ func (s *Store) Transfer(ctx context.Context, fromID, toID string, amount int64)
 	// aborted (Demo 6), and only Rollback ends it and frees the
 	// connection. After a successful Commit, this does nothing.
 	defer tx.Rollback()
+
+	// Never wait long for a lock (Demo 8): a stuck transaction elsewhere
+	// must not pile up our requests and exhaust the pool. set_config(...,
+	// true) is SET LOCAL: it ends with this transaction, so the connection
+	// goes back to the pool unchanged. (SET itself can't take a $1.)
+	if _, err := tx.ExecContext(ctx, `SELECT set_config('lock_timeout', $1, true)`, lockTimeout); err != nil {
+		return err
+	}
 
 	// Lock ordering: always the smaller ID first, whatever the direction.
 	first, second := fromID, toID
@@ -270,7 +311,27 @@ func saveBalance(ctx context.Context, tx *sql.Tx, id string, acc bank.BankAccoun
 const (
 	sqlstateUniqueViolation = "23505" // a duplicate primary key or UNIQUE value
 	sqlstateCheckViolation  = "23514" // a CHECK constraint said no
+	sqlstateDeadlock        = "40P01" // deadlock_detected: we were the victim
+	sqlstateLockTimeout     = "55P03" // lock_not_available: lock_timeout ran out
 )
+
+const (
+	// maxAttempts bounds the deadlock retries: a deadlock that keeps coming
+	// back is a bug somewhere (a code path locking in the wrong order), and
+	// retrying forever would only hide it and pile up requests.
+	maxAttempts = 3
+	// lockTimeout is the longest one statement waits for a row lock. A
+	// normal transfer holds its locks for a few ms, so only something stuck
+	// ever reaches this.
+	lockTimeout = "2s"
+)
+
+// isPgCode reports whether err (anywhere in its chain) is a Postgres
+// error with the given SQLSTATE.
+func isPgCode(err error, code string) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == code
+}
 
 // mapErr translates database errors into the bank's sentinel errors, so
 // callers (like httpapi) can use errors.Is without knowing about SQL.
@@ -293,6 +354,9 @@ func mapErr(err error) error {
 			// Two %w: errors.Is finds the sentinel AND the original
 			// stays in the chain, so the log shows the constraint name.
 			return fmt.Errorf("%w: %w", bank.ErrAccountExists, err)
+		case sqlstateLockTimeout:
+			// We waited too long for a lock: nothing changed, try later.
+			return fmt.Errorf("%w: %w", bank.ErrBusy, err)
 		case sqlstateCheckViolation:
 			// Right for Open (the client sent the bad values). Transfer's
 			// UPDATEs don't come through here: see saveBalance.

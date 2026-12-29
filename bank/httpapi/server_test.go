@@ -7,6 +7,7 @@ import (
 	"bank/httpapi"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -376,5 +377,36 @@ func TestTransferContextErrors(t *testing.T) {
 			checkBalance(t, b, "acc-01", 100000)
 			checkBalance(t, b, "acc-02", 20000)
 		})
+	}
+}
+
+// busyStore is a fake Store: it EMBEDS a real in-memory bank (so Balance
+// and Open work as usual) and overrides only Transfer, which always fails
+// the way pgstore does after a lock timeout. No database needed.
+type busyStore struct {
+	*bank.Bank
+}
+
+func (busyStore) Transfer(ctx context.Context, fromID, toID string, amount int64) error {
+	return fmt.Errorf("transfer %s -> %s: %w: lock timeout (SQLSTATE 55P03)", fromID, toID, bank.ErrBusy)
+}
+
+func TestTransferBusy(t *testing.T) {
+	h := httpapi.NewServer(busyStore{Bank: bank.NewBank(nil)})
+	rec := do(t, h, "POST", "/transfers", `{"from":"acc-01","to":"acc-02","amount_cents":100}`)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", rec.Code)
+	}
+	if got := rec.Header().Get("Retry-After"); got != "1" {
+		t.Errorf("Retry-After = %q, want \"1\"", got)
+	}
+	body := decodeJSON(t, rec)
+	if body.Error != bank.ErrBusy.Error() {
+		t.Errorf("error = %q, want %q", body.Error, bank.ErrBusy.Error())
+	}
+	// The internals (SQLSTATE, lock timeout) stay in our logs.
+	if strings.Contains(rec.Body.String(), "55P03") {
+		t.Errorf("body leaks internal details: %s", rec.Body.String())
 	}
 }

@@ -432,3 +432,121 @@ func TestTransferConcurrentBothWays(t *testing.T) {
 	}
 	t.Logf("a->b=%d b->a=%d refused=%d a=%d b=%d", aToB, bToA, refused, a, b)
 }
+
+// waitForLockWait polls until some session in the database is waiting for
+// a lock, so a test knows the other side has reached its wait.
+func waitForLockWait(t *testing.T, db *sql.DB) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var n int
+		err := db.QueryRow(`SELECT count(*) FROM pg_stat_activity
+		                     WHERE wait_event_type = 'Lock' AND datname = current_database()`).Scan(&n)
+		if err != nil {
+			t.Fatalf("pg_stat_activity: %v", err)
+		}
+		if n > 0 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("nobody started waiting for a lock within 5s")
+}
+
+// TestTransferRetriesDeadlock builds a REAL deadlock between Transfer and
+// "other code" that locks the same two rows in the opposite order, and
+// checks that Transfer retries and succeeds exactly once.
+func TestTransferRetriesDeadlock(t *testing.T) {
+	store, prefix := newTestStore(t)
+	a, b := prefix+"a", prefix+"b" // a < b, so Transfer locks a first
+	openAll(t, store, prefix, map[string]bank.BankAccount{
+		"a": current("Ann", 10000, 0),
+		"b": current("Ben", 10000, 0),
+	})
+	other := connect(t, envOr("PGSTORE_TEST_ADMIN_DSN", defaultAdminDSN))
+	ctx := context.Background()
+
+	// "Other code" (think: a batch job) locks b FIRST.
+	tx, err := other.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	// Make the victim predictable: this side looks for deadlocks only after
+	// 10s, so Transfer (1s, the default) always finds the cycle first and is
+	// the one rolled back. Only a superuser may change deadlock_timeout.
+	mustExec(t, tx, `SET LOCAL deadlock_timeout = '10s'`)
+	mustExec(t, tx, `UPDATE accounts SET balance_cents = balance_cents WHERE id = $1`, b)
+
+	// Transfer a -> b: locks a, then waits for b (held by tx).
+	done := make(chan error, 1) // buffered: the goroutine can't leak if the test stops early
+	start := time.Now()
+	go func() { done <- store.Transfer(ctx, a, b, 100) }()
+	waitForLockWait(t, other)
+
+	// Now tx wants a, which Transfer holds: the cycle is complete. This
+	// blocks until Postgres rolls Transfer's first attempt back (~1s).
+	mustExec(t, tx, `UPDATE accounts SET balance_cents = balance_cents WHERE id = $1`, a)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Transfer's second attempt gets both locks and succeeds.
+	if err := <-done; err != nil {
+		t.Fatalf("Transfer: %v (want success after a retry)", err)
+	}
+	if elapsed := time.Since(start); elapsed < time.Second {
+		t.Errorf("took %v: under deadlock_timeout (1s), so no deadlock really happened", elapsed)
+	}
+	// Exactly ONE transfer of 1.00, not zero and not two.
+	if got := balanceOf(t, store, a); got != 9900 {
+		t.Errorf("a = %d, want 9900", got)
+	}
+	if got := balanceOf(t, store, b); got != 10100 {
+		t.Errorf("b = %d, want 10100", got)
+	}
+}
+
+// TestTransferLockTimeout: a lock held for too long elsewhere gives
+// ErrBusy after lock_timeout (2s), instead of waiting forever.
+func TestTransferLockTimeout(t *testing.T) {
+	store, prefix := newTestStore(t)
+	a, b := prefix+"a", prefix+"b"
+	openAll(t, store, prefix, map[string]bank.BankAccount{
+		"a": current("Ann", 10000, 0),
+		"b": current("Ben", 10000, 0),
+	})
+	other := connect(t, envOr("PGSTORE_TEST_ADMIN_DSN", defaultAdminDSN))
+	ctx := context.Background()
+
+	// Something holds a's lock and doesn't let go (a stuck transaction).
+	tx, err := other.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	mustExec(t, tx, `SELECT 1 FROM accounts WHERE id = $1 FOR UPDATE`, a)
+
+	start := time.Now()
+	err = store.Transfer(ctx, a, b, 100)
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, bank.ErrBusy) {
+		t.Fatalf("error = %v, want ErrBusy", err)
+	}
+	if elapsed < 2*time.Second || elapsed > 4*time.Second {
+		t.Errorf("gave up after %v, want about 2s (lock_timeout)", elapsed)
+	}
+	tx.Rollback() // let go, so we can check the balances
+	if got := balanceOf(t, store, a); got != 10000 {
+		t.Errorf("a = %d, want 10000 (unchanged)", got)
+	}
+	t.Logf("gave up after %v: %v", elapsed.Round(time.Millisecond), err)
+}
+
+func mustExec(t *testing.T, tx *sql.Tx, query string, args ...any) {
+	t.Helper()
+	if _, err := tx.Exec(query, args...); err != nil {
+		t.Fatalf("%s: %v", query, err)
+	}
+}
